@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>高级感手势交互圣诞树 (Web版)</title>
+    <style>
+        body { 
+            margin: 0; 
+            background: #050505; /* 深色背景 */
+            overflow: hidden; 
+            font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; 
+        }
+        #container { 
+            width: 100vw; 
+            height: 100vh; 
+            position: absolute;
+            top: 0; left: 0;
+        }
+        /* UI 层样式 */
+        #ui-layer { 
+            position: absolute; 
+            top: 30px; 
+            left: 30px; 
+            z-index: 10; 
+            color: #d4af37; /* 金属金 */
+            pointer-events: none; /* 让鼠标事件穿透到画布 */
+            user-select: none;
+        }
+        h2 {
+            margin: 0;
+            font-weight: 300;
+            letter-spacing: 2px;
+            text-shadow: 0 0 10px rgba(212, 175, 55, 0.5);
+        }
+        .guide { 
+            margin-top: 15px; 
+            font-size: 14px; 
+            color: rgba(255,255,255,0.8); 
+            line-height: 1.8;
+            background: rgba(0,0,0,0.3);
+            padding: 15px;
+            border-radius: 8px;
+            border: 1px solid rgba(212, 175, 55, 0.3);
+            backdrop-filter: blur(5px);
+        }
+        .btn { 
+            pointer-events: auto; 
+            background: linear-gradient(45deg, #d4af37, #f2d06b);
+            border: none; 
+            color: #000; 
+            padding: 12px 24px; 
+            cursor: pointer; 
+            border-radius: 4px;
+            font-weight: bold;
+            margin-top: 20px;
+            box-shadow: 0 4px 15px rgba(212, 175, 55, 0.4);
+            transition: transform 0.2s;
+        }
+        .btn:hover { transform: scale(1.05); }
+        
+        /* 摄像头预览窗口（镜像显示） */
+        #video-input { 
+            position: absolute; 
+            bottom: 20px; 
+            right: 20px; 
+            width: 200px; 
+            height: 150px;
+            transform: scaleX(-1); /* 镜像翻转 */
+            border-radius: 12px; 
+            border: 2px solid #d4af37; 
+            opacity: 0.8;
+            z-index: 20;
+            object-fit: cover;
+        }
+        #loading {
+            position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: #d4af37; font-size: 20px; z-index: 100;
+        }
+    </style>
+</head>
+<body>
+
+<div id="loading">正在加载 AI 模型和场景...</div>
+
+<div id="ui-layer">
+    <h2>Gesture Christmas Tree</h2>
+    <div class="guide">
+        <div style="margin-bottom: 10px;"><strong>交互指南:</strong></div>
+        ✊ <b>握拳</b>：聚合为圣诞树形态<br>
+        🖐 <b>五指张开</b>：进入散开漂浮形态<br>
+        👋 <b>手掌移动</b> (散开时)：旋转观察视角<br>
+        👌 <b>捏合手势</b>：放大查看照片
+    </div>
+    <input type="file" id="upload" multiple accept="image/*" style="display:none">
+    <button class="btn" onclick="document.getElementById('upload').click()">上传照片云 (支持多选)</button>
+</div>
+
+<video id="video-input" playsinline></video>
+<div id="container"></div>
+
+<script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+    }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { gsap } from 'https://cdn.skypack.dev/gsap';
+import { Hands } from "https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js";
+
+// Let's go!
+
+// --- 1. 基础场景设置 ---
+const COLORS = {
+    green: 0x1b4332,   // 哑光绿
+    gold: 0xd4af37,    // 金属金
+    red: 0xc0392b,     // 圣诞红
+    bg: 0x050505       // 深色背景
+};
+const PARTICLE_COUNT = 500; // 构件总数
+let currentState = 'GATHER'; // 状态枚举: GATHER (聚合), SCATTER (散开)
+
+const scene = new THREE.Scene();
+// 使用雾化增强深邃感
+scene.fog = new THREE.FogExp2(COLORS.bg, 0.02);
+
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+// 初始相机位置，稍微仰拍
+camera.position.set(0, 8, 25);
+camera.lookAt(0, 5, 0);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+// 色调映射，让高亮更真实
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.2;
+document.getElementById('container').appendChild(renderer.domElement);
+
+// --- 2. 后期处理 (辉光效果) ---
+const renderScene = new RenderPass(scene, camera);
+// 参数：分辨率, 强度, 半径, 阈值
+const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.6, 0.5, 0.85);
+const composer = new EffectComposer(renderer);
+composer.addPass(renderScene);
+composer.addPass(bloomPass);
+
+// --- 3. 灯光系统 ---
+const ambientLight = new THREE.AmbientLight(0xffffff, 0.4);
+scene.add(ambientLight);
+
+// 主光源 - 金色暖光
+const mainLight = new THREE.PointLight(COLORS.gold, 3, 100);
+mainLight.position.set(10, 30, 20);
+scene.add(mainLight);
+
+// 补光 - 红色氛围光
+const rimLight = new THREE.PointLight(COLORS.red, 2, 80);
+rimLight.position.set(-20, 10, -10);
+scene.add(rimLight);
+
+
+// --- 4. 创建圣诞树构件 (InstancedMesh) ---
+// 我们使用三种基本几何体：球体、方块、圆柱体(糖果棍)
+const geometries = [
+    new THREE.SphereGeometry(0.35, 16, 16),
+    new THREE.BoxGeometry(0.5, 0.5, 0.5),
+    new THREE.CylinderGeometry(0.1, 0.1, 1.2, 8)
+];
+
+// 创建三种材质：哑光绿、金属金、圣诞红
+const materials = [
+    new THREE.MeshStandardMaterial({ color: COLORS.green, roughness: 0.8, metalness: 0.1 }),
+    new THREE.MeshStandardMaterial({ color: COLORS.gold, roughness: 0.2, metalness: 0.8, emissive: COLORS.gold, emissiveIntensity: 0.2 }),
+    new THREE.MeshStandardMaterial({ color: COLORS.red, roughness: 0.4, metalness: 0.3 })
+];
+
+const instancedMeshes = [];
+// 每个 InstanceMesh 负责大约三分之一的粒子
+const countPerMesh = Math.floor(PARTICLE_COUNT / 3);
+
+geometries.forEach((geo, idx) => {
+    const mesh = new THREE.InstancedMesh(geo, materials[idx], countPerMesh);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    scene.add(mesh);
+    instancedMeshes.push(mesh);
+});
+
+// --- 5. 计算目标位置数据 ---
+const gatherPositions = []; // 聚合态坐标数组
+const scatterPositions = []; // 散开态坐标数组
+
+for (let i = 0; i < PARTICLE_COUNT; i++) {
+    // a. 计算聚合态 (圆锥螺旋)
+    // 高度从下往上
+    const hRatio = i / PARTICLE_COUNT; // 0 到 1
+    const y = hRatio * 20 - 2; // 高度范围 -2 到 18
+    // 半径随高度减小，形成圆锥
+    const radius = (1 - hRatio) * 8 + 0.5;
+    // 螺旋角度
+    const angle = hRatio * Math.PI * 20; // 绕 10 圈
+    
+    gatherPositions.push(new THREE.Vector3(
+        Math.cos(angle) * radius + (Math.random()-0.5), // 加一点随机扰动
+        y + (Math.random()-0.5),
+        Math.sin(angle) * radius + (Math.random()-0.5)
+    ));
+    
+    // b. 计算散开态 (随机分布空间)
+    scatterPositions.push(new THREE.Vector3(
+        (Math.random() - 0.5) * 60,
+        (Math.random() - 0.5) * 60 + 10, // 整体偏上一点
+        (Math.random() - 0.5) * 60
+    ));
+}
+
+// --- 6. 核心动画：状态切换 ---
+// 使用 GSAP 平滑过渡 InstancedMesh 的矩阵
+const dummy = new THREE.Object3D(); // 用于计算矩阵的临时对象
+const currentPositions = []; // 存储当前所有粒子的实时位置，用于 GSAP 动画目标
+
+// 初始化位置数组
+for(let i=0; i<PARTICLE_COUNT; i++) {
+    currentPositions.push(new THREE.Vector3(0,0,0));
+}
+
+function transitionState(newState) {
+    if (currentState === newState) return;
+    currentState = newState;
+    console.log(`State changed to: ${currentState}`);
+
+    const targetPositions = newState === 'GATHER' ? gatherPositions : scatterPositions;
+    const duration = newState === 'GATHER' ? 2.0 : 1.5; // 聚合慢一点，散开快一点
+    const easeType = newState === 'GATHER' ? "elastic.out(1, 0.5)" : "power3.out";
+
+    let globalIdx = 0;
+    instancedMeshes.forEach(mesh => {
+        for (let i = 0; i < mesh.count; i++) {
+            // 获取当前粒子的位置作为动画起点
+            const startPos = currentPositions[globalIdx];
+            const endPos = targetPositions[globalIdx];
+            
+            // 对每个粒子应用 GSAP 动画
+            gsap.to(startPos, {
+                x: endPos.x,
+                y: endPos.y,
+                z: endPos.z,
+                duration: duration + Math.random() * 0.5, // 增加随机延迟，更有层次感
+                ease: easeType,
+                onUpdate: () => {
+                    // 在动画每一帧更新 InstancedMesh 的矩阵
+                    dummy.position.copy(startPos);
+                    // 散开状态加一点自转
+                    if (newState === 'SCATTER') {
+                        dummy.rotation.set(startPos.x*0.1, startPos.y*0.1, 0);
+                    } else {
+                        dummy.rotation.set(0,0,0);
+                    }
+                    dummy.updateMatrix();
+                    mesh.setMatrixAt(i, dummy.matrix);
+                },
+                onComplete: () => {
+                     mesh.instanceMatrix.needsUpdate = true;
+                }
+            });
+            globalIdx++;
+        }
+    });
+}
+
+// --- 7. 照片云功能 ---
+const photoGroup = new THREE.Group();
+scene.add(photoGroup);
+let photos = [];
+
+document.getElementById('upload').addEventListener('change', (e) => {
+    const files = Array.from(e.target.files);
+    if (files.length === 0) return;
+    
+    // 清除旧照片
+    photos.forEach(p => photoGroup.remove(p));
+    photos = [];
+
+    files.forEach((file) => {
+        const reader = new FileReader();
+        reader.onload = (event) => {
+            const texture = new THREE.TextureLoader().load(event.target.result);
+            // 保持照片比例
+            const aspect = texture.image ? texture.image.width / texture.image.height : 1;
+            const mat = new THREE.MeshBasicMaterial({ map: texture, side: THREE.DoubleSide });
+            // 给照片加一个发光的边框效果（通过背面的稍微大一点的金色平面实现）
+            const borderMat = new THREE.MeshBasicMaterial({color: COLORS.gold});
+            const borderPlane = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 3.2/aspect), borderMat);
+            borderPlane.position.z = -0.05;
+
+            const photoPlane = new THREE.Mesh(new THREE.PlaneGeometry(3, 3/aspect), mat);
+            photoPlane.add(borderPlane);
+            
+            // 初始随机位置
+            resetPhotoPosition(photoPlane);
+            
+            photoGroup.add(photoPlane);
+            photos.push(photoPlane);
+
+            // 如果当前是聚合态，照片先隐藏在下面
+            if (currentState === 'GATHER') {
+                photoGroup.position.y = -100;
+            }
+        };
+        reader.readAsDataURL(file);
+    });
+});
+
+function resetPhotoPosition(plane) {
+    plane.position.set((Math.random()-0.5)*40, (Math.random()-0.5)*30 + 10, (Math.random()-0.5)*40);
+    plane.rotation.set(Math.random()*0.5, Math.random()*0.5, 0);
+    plane.scale.set(1,1,1);
+}
+
+
+// --- 8. MediaPipe 手势识别集成 ---
+const videoElement = document.getElementById('video-input');
+let lastVideoTime = -1;
+let isPinching = false;
+
+const hands = new Hands({locateFile: (file) => {
+    return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+}});
+
+hands.setOptions({
+    maxNumHands: 1,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.7,
+    minTrackingConfidence: 0.6
+});
+
+hands.onResults(onHandsResults);
+
+function onHandsResults(results) {
+    document.getElementById('loading').style.display = 'none';
+
+    if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+        const landmarks = results.multiHandLandmarks[0];
+        
+        // --- 手势逻辑 1: 握拳 vs 张开 (通过指尖到掌心的平均距离判断) ---
+        const wrist = landmarks[0];
+        // 指尖索引: 8(食指), 12(中指), 16(无名指), 20(小指)
+        const fingerTips = [8, 12, 16, 20];
+        let avgDist = 0;
+        fingerTips.forEach(idx => {
+            avgDist += Math.hypot(landmarks[idx].x - wrist.x, landmarks[idx].y - wrist.y);
+        });
+        avgDist /= fingerTips.length;
+
+        // 阈值需要根据实际体验微调
+        if (avgDist < 0.25) {
+            transitionState('GATHER');
+            // 聚合时隐藏照片
+            gsap.to(photoGroup.position, { y: -100, duration: 1, ease: "power2.in" });
+        } else if (avgDist > 0.45) {
+            transitionState('SCATTER');
+            // 散开时显示照片
+            gsap.to(photoGroup.position, { y: 0, duration: 1, ease: "power2.out" });
+        }
+
+        // --- 手势逻辑 2: 旋转相机 (仅在散开状态下) ---
+        if (currentState === 'SCATTER') {
+            // 使用手掌中心点 (索引9) 映射到屏幕坐标
+            // x 范围通常在 0.2-0.8 之间，映射到 -1 到 1
+            const handX = (landmarks[9].x - 0.5) * 3; 
+            const handY = (landmarks[9].y - 0.5) * 3;
+            
+            // 使用 GSAP 平滑相机移动，避免抖动
+            gsap.to(camera.position, {
+                x: Math.sin(handX) * 30,
+                z: Math.cos(handX) * 30,
+                y: -handY * 20 + 10, // 手向上，相机向下看
+                duration: 1.2,
+                ease: "power1.out"
+            });
+            camera.lookAt(0, 5, 0);
+        } else {
+            // 聚合状态复位相机
+             gsap.to(camera.position, { x: 0, y: 8, z: 25, duration: 1 });
+             camera.lookAt(0, 5, 0);
+        }
+
+        // --- 手势逻辑 3: 捏合 (Pinch) 放大照片 ---
+        // 计算食指指尖(8)和大拇指指尖(4)的距离
+        const pinchDist = Math.hypot(landmarks[8].x - landmarks[4].x, landmarks[8].y - landmarks[4].y);
+        
+        if (pinchDist < 0.08 && !isPinching && currentState === 'SCATTER' && photos.length > 0) {
+            isPinching = true;
+            // 原型简化逻辑：将第一张照片飞到镜头前放大
+            // 实际项目可用 Raycaster 检测手指指向的照片
+            const targetPhoto = photos[0]; 
+            
+            // 将照片坐标转换到相机前方
+            const cameraDirection = new THREE.Vector3();
+            camera.getWorldDirection(cameraDirection);
+            const targetPos = camera.position.clone().add(cameraDirection.multiplyScalar(10));
+            
+            gsap.to(targetPhoto.position, {
+                x: targetPos.x, y: targetPos.y, z: targetPos.z,
+                duration: 0.8
+            });
+            gsap.to(targetPhoto.scale, { x: 3, y: 3, z: 3, duration: 0.8 });
+            gsap.to(targetPhoto.rotation, { 
+                x: camera.rotation.x, y: camera.rotation.y, z: camera.rotation.z, duration: 0.8
+            });
+
+        } else if (pinchDist > 0.12 && isPinching) {
+            isPinching = false;
+            // 松开捏合，照片复位
+             if (photos.length > 0) {
+                 gsap.to(photos[0].scale, { x: 1, y: 1, z: 1, duration: 0.5 });
+                 // 可以加一个逻辑让它回到原来的随机位置，这里简化处理
+             }
+        }
+    }
+}
+
+
+// --- 9. 启动和渲染循环 ---
+
+// 初始化一次位置
+transitionState('GATHER');
+// 强制初始更新矩阵
+instancedMeshes.forEach(mesh => mesh.instanceMatrix.needsUpdate = true);
+
+
+async function startApp() {
+    try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+        videoElement.srcObject = stream;
+        await videoElement.play();
+        
+        function renderLoop() {
+            requestAnimationFrame(renderLoop);
+            
+            // MediaPipe 检测
+            if (videoElement.currentTime !== lastVideoTime) {
+                lastVideoTime = videoElement.currentTime;
+                hands.send({image: videoElement});
+            }
+
+            // 场景微动：让散开的粒子缓慢漂浮，增加灵动感
+            if (currentState === 'SCATTER') {
+                const time = Date.now() * 0.0005;
+                instancedMeshes.forEach((mesh, idx) => {
+                    mesh.rotation.y = Math.sin(time + idx) * 0.05;
+                });
+                photoGroup.rotation.y = Math.cos(time) * 0.02;
+            }
+
+            // 使用合成器渲染（包含辉光）
+            composer.render();
+        }
+        renderLoop();
+
+    } catch (err) {
+        console.error("摄像头启动失败:", err);
+        alert("无法访问摄像头，手势交互功能将不可用。请确保在 HTTPS 环境下运行并授予权限。");
+        document.getElementById('loading').style.display = 'none';
+    }
+}
+
+startApp();
+
+// 窗口大小调整自适应
+window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    composer.setSize(window.innerWidth, window.innerHeight);
+    bloomPass.setSize(window.innerWidth, window.innerHeight);
+});
+
+</script>
+</body>
+</html>
